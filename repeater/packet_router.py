@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 
 from openhop_core.node.handlers.ack import AckHandler
 from openhop_core.node.handlers.advert import AdvertHandler
@@ -17,6 +18,7 @@ from openhop_core.protocol import Packet
 from openhop_core.protocol.constants import (
     PAYLOAD_TYPE_GRP_DATA,
     PAYLOAD_TYPE_GRP_TXT,
+    PAYLOAD_TYPE_TXT_MSG,
     PH_ROUTE_MASK,
     PH_TYPE_MASK,
     PH_TYPE_SHIFT,
@@ -32,6 +34,9 @@ logger = logging.getLogger("PacketRouter")
 # Deliver PATH and protocol-response (PATH) to companion at most once per logical packet
 # so the client is not spammed with duplicate telemetry when the mesh delivers multiple copies.
 _COMPANION_DEDUPE_TTL_SEC = 60.0
+_COMPANION_TEXT_TYPES = {PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_GRP_TXT}
+_COMPANION_TEXT_ECHO_TTL_SEC = 60.0
+_COMPANION_TEXT_ECHO_LIMIT = 256
 
 # Normal policy/forwarding drop outcomes (logged at debug, not warning). The engine
 # is the single source of truth via DropReason; string-form acceptance is retained
@@ -132,6 +137,8 @@ class PacketRouter:
         self.router_task = None
         # Serialize injects so one local TX completes before the next is processed
         self._inject_lock = asyncio.Lock()
+        self._companion_text_inflight: tuple[bytes, str] | None = None
+        self._companion_text_sent: OrderedDict[bytes, dict[str, float]] = OrderedDict()
         # Hash -> expiry time; skip delivering same PATH/protocol-response to companions more than once
         self._companion_delivered = {}
         # Safety valve: cap the number of _route_packet tasks sleeping concurrently.
@@ -299,6 +306,37 @@ class PacketRouter:
             return True
         return False
 
+    def _companion_text_rx_origins(self, packet: Packet) -> set[str]:
+        if not (self._companion_text_inflight or self._companion_text_sent):
+            return set()
+        if packet.get_payload_type() not in _COMPANION_TEXT_TYPES:
+            return set()
+        # MeshCore's packet hash ignores route and path for text packets, so a
+        # relay's appended hops do not hide the original locally sent payload.
+        key = packet.calculate_packet_hash()
+        now = time.monotonic()
+        origins = {
+            origin
+            for origin, expiry in self._companion_text_sent.get(key, {}).items()
+            if expiry > now
+        }
+        if self._companion_text_inflight and self._companion_text_inflight[0] == key:
+            origins.add(self._companion_text_inflight[1])
+        return origins
+
+    def companion_text_raw_rx_origins(self, data: bytes) -> set[str]:
+        """Find the local text senders to exclude from an over-the-air RX push."""
+        if not (self._companion_text_inflight or self._companion_text_sent) or not data:
+            return set()
+        if ((data[0] >> PH_TYPE_SHIFT) & PH_TYPE_MASK) not in _COMPANION_TEXT_TYPES:
+            return set()
+        packet = Packet()
+        try:
+            packet.read_from(data)
+        except ValueError:
+            return set()
+        return self._companion_text_rx_origins(packet)
+
     def _companion_bridges_for_packet(self, packet, metadata: dict) -> dict:
         """Return companion bridges unless policy drop or origin exclusion blocks delivery.
 
@@ -318,11 +356,16 @@ class PacketRouter:
         # text form the frame servers compare against (main.py:787, :1167), and a
         # non-int key would raise inside the f-string. Do not simplify either away.
         origin_hash = getattr(packet, "_injected_origin_hash", None)
-        if isinstance(origin_hash, str):
+        origins = (
+            {origin_hash}
+            if isinstance(origin_hash, str)
+            else self._companion_text_rx_origins(packet)
+        )
+        if origins:
             companion_bridges = {
                 key: bridge
                 for key, bridge in companion_bridges.items()
-                if not (isinstance(key, int) and f"0x{key:02x}" == origin_hash)
+                if not (isinstance(key, int) and f"0x{key:02x}" in origins)
             }
         return companion_bridges
 
@@ -468,8 +511,21 @@ class PacketRouter:
             # Serialize injects so one local TX completes before the next runs
             # (avoids duty-cycle or dispatcher races where a later packet goes out first)
             async with self._inject_lock:
-                # Use local_transmission=True to bypass forwarding logic
-                sent = await self.daemon.repeater_handler(packet, metadata, local_transmission=True)
+                if isinstance(origin_hash, str) and ptype in _COMPANION_TEXT_TYPES:
+                    self._companion_text_inflight = (packet.calculate_packet_hash(), origin_hash)
+                try:
+                    sent = await self.daemon.repeater_handler(
+                        packet, metadata, local_transmission=True
+                    )
+                    if sent and self._companion_text_inflight:
+                        key, origin = self._companion_text_inflight
+                        origins = self._companion_text_sent.pop(key, {})
+                        origins[origin] = time.monotonic() + _COMPANION_TEXT_ECHO_TTL_SEC
+                        self._companion_text_sent[key] = origins
+                        if len(self._companion_text_sent) > _COMPANION_TEXT_ECHO_LIMIT:
+                            self._companion_text_sent.popitem(last=False)
+                finally:
+                    self._companion_text_inflight = None
             if not sent:
                 logger.warning("Injected packet failed local transmission")
                 return False

@@ -1336,13 +1336,20 @@ class RepeaterDaemon:
 
         ``exclude_hash`` skips the frame server for that companion hash; used when
         echoing a companion's own injected TX so it never hears its own transmission.
-        OTA RX subscribers leave it unset, so received packets reach every companion.
+        For over-the-air copies, exclude the originating companion when a recent
+        local text transmission matches the received packet.
         """
         servers = getattr(self, "companion_frame_servers", [])
         if not servers:
             return
+        if exclude_hash is not None:
+            excluded = {exclude_hash}
+        elif self.router is not None:
+            excluded = self.router.companion_text_raw_rx_origins(data)
+        else:
+            excluded = set()
         for fs in servers:
-            if exclude_hash is not None and getattr(fs, "companion_hash", None) == exclude_hash:
+            if getattr(fs, "companion_hash", None) in excluded:
                 continue
             try:
                 fs.push_rx_raw(snr, rssi, data)

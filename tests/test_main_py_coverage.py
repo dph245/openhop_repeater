@@ -6,9 +6,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from openhop_core.node.dispatcher import Dispatcher
-from openhop_core.protocol import PacketBuilder
+from openhop_core.protocol import Packet, PacketBuilder
 from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_GRP_TXT,
     PAYLOAD_TYPE_RAW_CUSTOM,
+    PAYLOAD_TYPE_TXT_MSG,
+    PH_TYPE_SHIFT,
     ROUTE_TYPE_FLOOD,
     ROUTE_TYPE_TRANSPORT_DIRECT,
     ROUTE_TYPE_TRANSPORT_FLOOD,
@@ -19,6 +22,7 @@ from repeater.exceptions import ConfigurationError
 from repeater.identity_manager import IdentityConfigurationError
 from repeater.main import RepeaterDaemon
 from repeater.main import main as repeater_main
+from repeater.packet_router import PacketRouter
 
 
 class _FakeIdentity:
@@ -27,6 +31,58 @@ class _FakeIdentity:
 
     def get_public_key(self):
         return self._pubkey
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload_type", [PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_GRP_TXT])
+async def test_companion_text_returning_over_radio_is_hidden_only_from_sender(
+    payload_type, monkeypatch
+):
+    elapsed = 0.0
+    clock = SimpleNamespace(monotonic=lambda: elapsed)
+    monkeypatch.setattr("repeater.packet_router.time", clock)
+    daemon = RepeaterDaemon(_base_config(), radio=object())
+    router = daemon.router = PacketRouter(daemon)
+    sender = SimpleNamespace(companion_hash="0x1a", push_rx_raw=MagicMock())
+    other = SimpleNamespace(companion_hash="0x2b", push_rx_raw=MagicMock())
+    daemon.companion_frame_servers = [sender, other]
+    daemon.companion_bridges = {0x1A: sender, 0x2B: other}
+
+    packet = Packet()
+    packet.header = (payload_type << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD
+    packet.payload = b"\x71\x8c" + b"\xaa" * 20
+    packet.payload_len = len(packet.payload)
+    radio_copy = Packet()
+    radio_copy.read_from(packet.write_to())
+    radio_copy.set_path(b"\x32")
+    returned = radio_copy.write_to()
+
+    async def receive_during_tx(*args, **kwargs):
+        await daemon._on_raw_rx_for_companions(packet.write_to(), rssi=-60, snr=4.0)
+        return True
+
+    daemon.repeater_handler = AsyncMock(side_effect=receive_during_tx)
+    assert await router.inject_packet(packet, origin_hash=sender.companion_hash)
+    sender.push_rx_raw.assert_not_called()
+    assert other.push_rx_raw.call_count == 2  # radio copy and local TX echo
+
+    await daemon._on_raw_rx_for_companions(returned, rssi=-80, snr=1.5)
+    sender.push_rx_raw.assert_not_called()
+    other.push_rx_raw.assert_called_with(1.5, -80, returned)
+    assert router._companion_bridges_for_packet(radio_copy, {}) == {0x2B: other}
+
+    radio_copy.payload = b"\x71\x8c" + b"\xbb" * 20
+    incoming = radio_copy.write_to()
+    await daemon._on_raw_rx_for_companions(incoming, rssi=-85, snr=2.0)
+    sender.push_rx_raw.assert_called_once_with(2.0, -85, incoming)
+    other.push_rx_raw.assert_called_with(2.0, -85, incoming)
+    assert router._companion_bridges_for_packet(radio_copy, {}) == daemon.companion_bridges
+
+    elapsed = 61.0
+    radio_copy.read_from(returned)
+    await daemon._on_raw_rx_for_companions(returned, rssi=-80, snr=1.5)
+    sender.push_rx_raw.assert_called_with(1.5, -80, returned)
+    assert router._companion_bridges_for_packet(radio_copy, {}) == daemon.companion_bridges
 
 
 def _base_config():
