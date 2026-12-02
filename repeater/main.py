@@ -1336,8 +1336,8 @@ class RepeaterDaemon:
 
         ``exclude_hash`` skips the frame server for that companion hash; used when
         echoing a companion's own injected TX so it never hears its own transmission.
-        For over-the-air copies, exclude the originating companion when a recent
-        local text transmission matches the received packet.
+        For over-the-air copies, exclude the originating companion on matching
+        text echoes. Forward channel repeats with relay hops for repeat counting.
         """
         servers = getattr(self, "companion_frame_servers", [])
         if not servers:

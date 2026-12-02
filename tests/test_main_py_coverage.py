@@ -16,6 +16,7 @@ from openhop_core.protocol.constants import (
     ROUTE_TYPE_TRANSPORT_DIRECT,
     ROUTE_TYPE_TRANSPORT_FLOOD,
 )
+from openhop_core.protocol.packet_utils import PathUtils
 
 from repeater.companion.constants import STATS_TYPE_CORE, STATS_TYPE_PACKETS, STATS_TYPE_RADIO
 from repeater.exceptions import ConfigurationError
@@ -34,9 +35,17 @@ class _FakeIdentity:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload_type", [PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_GRP_TXT])
-async def test_companion_text_returning_over_radio_is_hidden_only_from_sender(
-    payload_type, monkeypatch
+@pytest.mark.parametrize(
+    "payload_type, route, hash_width",
+    [
+        (PAYLOAD_TYPE_TXT_MSG, ROUTE_TYPE_FLOOD, 1),
+        (PAYLOAD_TYPE_GRP_TXT, ROUTE_TYPE_FLOOD, 1),
+        (PAYLOAD_TYPE_GRP_TXT, ROUTE_TYPE_TRANSPORT_FLOOD, 3),
+    ],
+    ids=["private-text", "channel-flood", "channel-scoped-three-byte"],
+)
+async def test_companion_ignores_own_echo_but_keeps_channel_repeat_frames(
+    payload_type, route, hash_width, monkeypatch
 ):
     elapsed = 0.0
     clock = SimpleNamespace(monotonic=lambda: elapsed)
@@ -49,16 +58,20 @@ async def test_companion_text_returning_over_radio_is_hidden_only_from_sender(
     daemon.companion_bridges = {0x1A: sender, 0x2B: other}
 
     packet = Packet()
-    packet.header = (payload_type << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD
+    packet.header = (payload_type << PH_TYPE_SHIFT) | route
+    if route == ROUTE_TYPE_TRANSPORT_FLOOD:
+        packet.transport_codes = [0x1234, 0]
+    packet.set_path(b"", PathUtils.encode_path_len(hash_width, 0))
     packet.payload = b"\x71\x8c" + b"\xaa" * 20
     packet.payload_len = len(packet.payload)
     radio_copy = Packet()
-    radio_copy.read_from(packet.write_to())
-    radio_copy.set_path(b"\x32")
+    original = packet.write_to()
+    radio_copy.read_from(original)
+    radio_copy.set_path(b"\x32" * hash_width, PathUtils.encode_path_len(hash_width, 1))
     returned = radio_copy.write_to()
 
     async def receive_during_tx(*args, **kwargs):
-        await daemon._on_raw_rx_for_companions(packet.write_to(), rssi=-60, snr=4.0)
+        await daemon._on_raw_rx_for_companions(original, rssi=-60, snr=4.0)
         return True
 
     daemon.repeater_handler = AsyncMock(side_effect=receive_during_tx)
@@ -66,10 +79,20 @@ async def test_companion_text_returning_over_radio_is_hidden_only_from_sender(
     sender.push_rx_raw.assert_not_called()
     assert other.push_rx_raw.call_count == 2  # radio copy and local TX echo
 
-    await daemon._on_raw_rx_for_companions(returned, rssi=-80, snr=1.5)
+    await daemon._on_raw_rx_for_companions(original, rssi=-64, snr=3.0)
     sender.push_rx_raw.assert_not_called()
+    await daemon._on_raw_rx_for_companions(returned, rssi=-80, snr=1.5)
     other.push_rx_raw.assert_called_with(1.5, -80, returned)
     assert router._companion_bridges_for_packet(radio_copy, {}) == {0x2B: other}
+    await daemon._on_raw_rx_for_companions(returned, rssi=-81, snr=1.0)
+    if payload_type == PAYLOAD_TYPE_GRP_TXT:
+        assert sender.push_rx_raw.call_args_list == [
+            call(1.5, -80, returned),
+            call(1.0, -81, returned),
+        ]
+    else:
+        sender.push_rx_raw.assert_not_called()
+    sender.push_rx_raw.reset_mock()
 
     radio_copy.payload = b"\x71\x8c" + b"\xbb" * 20
     incoming = radio_copy.write_to()

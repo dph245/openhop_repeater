@@ -328,12 +328,21 @@ class PacketRouter:
         """Find the local text senders to exclude from an over-the-air RX push."""
         if not (self._companion_text_inflight or self._companion_text_sent) or not data:
             return set()
-        if ((data[0] >> PH_TYPE_SHIFT) & PH_TYPE_MASK) not in _COMPANION_TEXT_TYPES:
+        payload_type = (data[0] >> PH_TYPE_SHIFT) & PH_TYPE_MASK
+        if payload_type not in _COMPANION_TEXT_TYPES:
             return set()
         packet = Packet()
         try:
             packet.read_from(data)
         except ValueError:
+            return set()
+        # A local channel send starts with zero hops. Relay hops are evidence
+        # clients use to count repeats from the original 0x88 frames.
+        if (
+            payload_type == PAYLOAD_TYPE_GRP_TXT
+            and packet.is_route_flood()
+            and packet.get_path_hash_count() > 0
+        ):
             return set()
         return self._companion_text_rx_origins(packet)
 
