@@ -2,6 +2,9 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from copy import copy
 
 from openhop_core.node.handlers.ack import AckHandler
 from openhop_core.node.handlers.advert import AdvertHandler
@@ -37,6 +40,9 @@ _COMPANION_DEDUPE_TTL_SEC = 60.0
 _COMPANION_TEXT_TYPES = {PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_GRP_TXT}
 _COMPANION_TEXT_ECHO_TTL_SEC = 60.0
 _COMPANION_TEXT_ECHO_LIMIT = 256
+_local_ack_sink: ContextVar[tuple[str | None, Callable[[Packet, int], Awaitable[None]]] | None] = (
+    ContextVar("local_ack_sink", default=None)
+)
 
 # Normal policy/forwarding drop outcomes (logged at debug, not warning). The engine
 # is the single source of truth via DropReason; string-form acceptance is retained
@@ -425,6 +431,8 @@ class PacketRouter:
         one-byte prefix collision with a remote node — or a forged packet — fall
         through to the forwarding engine instead of being swallowed.
         """
+        if self._policy_blocks_companion(packet, metadata):
+            return False
         companion_bridges = self._companion_bridges_for_packet(packet, metadata)
         helper_handlers = getattr(helper, "handlers", {}) if helper else {}
         has_companion = dest_hash is not None and dest_hash in companion_bridges
@@ -451,6 +459,8 @@ class PacketRouter:
 
     def _record_for_ui(self, packet, metadata: dict) -> None:
         """Record an injection-only packet for the web UI (storage + recent_packets)."""
+        if getattr(packet, "_injected_for_tx", False) is True:
+            return  # The physical transmission was already recorded by the engine.
         handler = getattr(self.daemon, "repeater_handler", None)
         if handler and getattr(handler, "storage", None):
             try:
@@ -478,6 +488,109 @@ class PacketRouter:
                 pass
         await self.queue.put(packet)
 
+    async def _deliver_local_room_login(self, packet, metadata: dict, origin_hash: str) -> bool:
+        # ANON_REQ carries the sender's full key. Only the originating local
+        # companion can use the shortcut, and the room still verifies the MAC.
+        if len(packet.payload) < 34:
+            return False
+        public_key = bytes(packet.payload[1:33])
+        if origin_hash != f"0x{public_key[0]:02x}":
+            return False
+        bridge = getattr(self.daemon, "companion_bridges", {}).get(public_key[0])
+        login = getattr(self.daemon, "login_helper", None)
+        if bridge is None or login is None or public_key != bridge.get_public_key():
+            return False
+        if self._policy_blocks_companion(packet, dict(metadata)):
+            return False
+
+        consumed, reply = await login.process_local_room_login(packet)
+        if reply is not None and not self._policy_blocks_companion(reply, {}):
+            await bridge.process_received_packet(reply)
+        return consumed
+
+    def _companion_for_key(self, client_key: bytes):
+        bridge = getattr(self.daemon, "companion_bridges", {}).get(client_key[0])
+        return bridge if bridge is not None and bridge.get_public_key() == client_key else None
+
+    def has_local_companion(self, client_key: bytes) -> bool:
+        return self._companion_for_key(client_key) is not None
+
+    async def deliver_local_room_post(
+        self, packet: Packet, client_key: bytes, expected_crc: int
+    ) -> bool | None:
+        """Return None for a radio client, otherwise wait for the local bridge's ACK."""
+        bridge = self._companion_for_key(client_key)
+        if bridge is None:
+            return None
+
+        local_packet = copy(packet)
+        local_packet.header = (packet.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
+        local_packet.set_path(b"")
+        if self._policy_blocks_companion(local_packet, {}):
+            return False
+
+        ack = asyncio.get_running_loop().create_future()
+
+        async def confirm_local_post(_packet: Packet, crc: int) -> None:
+            if crc == expected_crc and not ack.done():
+                ack.set_result(True)
+
+        token = _local_ack_sink.set((f"0x{client_key[0]:02x}", confirm_local_post))
+        try:
+            result = await bridge.process_received_packet(local_packet)
+            if not result.authenticated:
+                return False
+            # The core schedules the ACK (and optional redundant copy) in a
+            # child task, which inherits the context of this delivery.
+            return await asyncio.wait_for(ack, timeout=2.0)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if not ack.done():
+                ack.cancel()
+            _local_ack_sink.reset(token)
+
+    async def _deliver_local_text(self, packet, origin_hash: str) -> bool:
+        if len(packet.payload) < 2:
+            return False
+        dest_hash, source_hash = packet.payload[:2]
+        bridges = getattr(self.daemon, "companion_bridges", {})
+        sender = bridges.get(source_hash)
+        recipient = bridges.get(dest_hash)
+        if sender is None or origin_hash != f"0x{source_hash:02x}":
+            return False
+        helper = getattr(self.daemon, "text_helper", None)
+        room = helper.handlers.get(dest_hash) if helper is not None else None
+        room_is_local = room is not None and room["type"] == "room_server"
+        if (recipient is None or recipient is sender) and not room_is_local:
+            return False
+        if self._policy_blocks_companion(packet, {}):
+            return False
+
+        local_packet = copy(packet)
+        local_packet.header = (packet.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
+        local_packet.set_path(b"")
+
+        async def forward_ack(ack_packet: Packet, crc: int) -> None:
+            await self._register_ack_with_dispatcher(crc, "local text ACK")
+            await sender.process_received_packet(ack_packet)
+
+        if recipient is not None and recipient is not sender:
+            token = _local_ack_sink.set((f"0x{dest_hash:02x}", forward_ack))
+            try:
+                if (await recipient.process_received_packet(local_packet)).authenticated:
+                    return True
+            finally:
+                _local_ack_sink.reset(token)
+
+        if room_is_local:
+            token = _local_ack_sink.set((None, forward_ack))
+            try:
+                return await helper.process_text_packet(local_packet)
+            finally:
+                _local_ack_sink.reset(token)
+        return False
+
     async def inject_packet(
         self,
         packet,
@@ -489,6 +602,11 @@ class PacketRouter:
         dispatcher = getattr(self.daemon, "dispatcher", None)
         wait_crc = None
         ack_reservation = None
+        wait_timeout = (
+            float(ack_timeout_s)
+            if isinstance(ack_timeout_s, (int, float)) and ack_timeout_s > 0
+            else 5.0
+        )
         try:
             metadata = {
                 "rssi": getattr(packet, "rssi", 0) or getattr(packet, "_rssi", 0),
@@ -508,6 +626,27 @@ class PacketRouter:
             packet._injected_origin_hash = origin_hash
 
             ptype = getattr(packet, "get_payload_type", lambda: None)()
+            local_ack = _local_ack_sink.get()
+            if (
+                local_ack is not None
+                and origin_hash == local_ack[0]
+                and ptype in (AckHandler.payload_type(), MultipartAckHandler.payload_type())
+            ):
+                ack_packet = (
+                    _unwrap_multipart_ack(packet)
+                    if ptype == MultipartAckHandler.payload_type()
+                    else packet
+                )
+                if ack_packet is not None and len(ack_packet.payload) >= 4:
+                    ack_crc = int.from_bytes(ack_packet.payload[:4], "little")
+                    await local_ack[1](ack_packet, ack_crc)
+                return True
+            if (
+                ptype == LoginServerHandler.payload_type()
+                and isinstance(origin_hash, str)
+                and await self._deliver_local_room_login(packet, metadata, origin_hash)
+            ):
+                return True
             if (
                 wait_for_ack
                 and ptype not in {AckHandler.payload_type(), AdvertHandler.payload_type()}
@@ -516,6 +655,17 @@ class PacketRouter:
             ):
                 wait_crc = expected_crc if expected_crc is not None else packet.get_crc()
                 ack_reservation = self._reserve_ack(dispatcher, wait_crc)
+
+            if (
+                ptype == TextMessageHandler.payload_type()
+                and isinstance(origin_hash, str)
+                and await self._deliver_local_text(packet, origin_hash)
+            ):
+                if wait_crc is None:
+                    return True
+                return await self._await_injected_ack(
+                    dispatcher, wait_crc, ack_reservation, wait_timeout
+                )
 
             # Serialize injects so one local TX completes before the next runs
             # (avoids duty-cycle or dispatcher races where a later packet goes out first)
@@ -574,11 +724,6 @@ class PacketRouter:
 
             if wait_crc is not None:
                 try:
-                    wait_timeout = (
-                        float(ack_timeout_s)
-                        if isinstance(ack_timeout_s, (int, float)) and ack_timeout_s > 0
-                        else 5.0
-                    )
                     ack_ok = await self._await_injected_ack(
                         dispatcher, wait_crc, ack_reservation, wait_timeout
                     )

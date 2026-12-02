@@ -114,6 +114,8 @@ class RoomServer:
         config: dict = None,
         config_manager=None,
         send_advert_callback=None,
+        local_room_delivery=None,
+        is_local_room_client=None,
     ):
 
         self.room_hash = room_hash
@@ -121,6 +123,8 @@ class RoomServer:
         self.local_identity = local_identity
         self.db = sqlite_handler
         self.packet_injector = packet_injector
+        self.local_room_delivery = local_room_delivery
+        self.is_local_room_client = is_local_room_client
         self.acl = acl
 
         # Create send_advert callback for this room server
@@ -234,6 +238,7 @@ class RoomServer:
 
         # Background task handle
         self._sync_task = None
+        self._radio_push = None
         self._running = False
 
         logger.info(
@@ -258,6 +263,11 @@ class RoomServer:
                 await self._sync_task
             except asyncio.CancelledError:
                 pass
+        if self._radio_push:
+            _, task = self._radio_push
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._radio_push = None
         logger.info(f"Room '{self.room_name}' sync loop stopped")
 
     async def add_post(
@@ -434,6 +444,24 @@ class RoomServer:
                 plaintext=plaintext,
                 route_type=route_type,
             )
+
+            if self.local_room_delivery is not None:
+                client_key = client_info.id.get_public_key()
+                delivered = await self.local_room_delivery(packet, client_key, expected_ack_crc)
+                if delivered is not None:
+                    if delivered:
+                        await self._handle_ack_received(client_key, post["post_timestamp"])
+                        logger.info(
+                            f"Room '{self.room_name}': Pushed post to "
+                            f"0x{client_key[0]:02X} locally, ACK received"
+                        )
+                    else:
+                        await self._handle_ack_timeout(client_key)
+                        logger.warning(
+                            f"Room '{self.room_name}': Local push to "
+                            f"0x{client_key[0]:02X} was not acknowledged"
+                        )
+                    return delivered
 
             # Add stored path for direct routing. out_path_len is the encoded
             # wire byte (bits 0-5 = hash count, bits 6-7 = hash size - 1);
@@ -677,6 +705,9 @@ class RoomServer:
                 if time.time() < self.next_push_time:
                     continue
 
+                if self._radio_push and self._radio_push[1].done():
+                    self._radio_push = None
+
                 # Get all clients for this room
                 all_clients = self.acl.get_all_clients()
                 if not all_clients:
@@ -708,6 +739,13 @@ class RoomServer:
                     client = all_clients[self.next_client_idx]
                     self.next_client_idx = (self.next_client_idx + 1) % len(all_clients)
                     clients_checked += 1
+                    client_key = client.id.get_public_key()
+                    use_radio_task = (
+                        self.is_local_room_client is not None
+                        and not self.is_local_room_client(client_key)
+                    )
+                    if use_radio_task and self._radio_push:
+                        continue
 
                     # An entry loaded from the stored ACL, or added by setperm,
                     # has not logged in since: firmware skips clients with no
@@ -782,7 +820,14 @@ class RoomServer:
                         # Check if enough time has passed since post creation
                         now = time.time()
                         if now >= post["post_timestamp"] + POST_SYNC_DELAY_SECS:
-                            # Push this post
+                            if use_radio_task:
+                                # Continue scanning for local clients while this
+                                # radio delivery waits for airtime and an ACK.
+                                self._radio_push = (
+                                    client_key,
+                                    asyncio.create_task(self.push_post_to_client(client, post)),
+                                )
+                                continue
                             await self.push_post_to_client(client, post)
                             self.next_push_time = time.time() + (SYNC_PUSH_INTERVAL_MS / 1000.0)
                             break  # Exit the while loop
@@ -824,6 +869,9 @@ class RoomServer:
             all_sync_states = self.db.get_all_room_clients(f"0x{self.room_hash:02X}")
 
             for sync_state in all_sync_states:
+                if self._radio_push and sync_state["client_pubkey"] == self._radio_push[0].hex():
+                    # The task owns this ACK timer through the entire radio send.
+                    continue
                 if sync_state["pending_ack_crc"] != 0:
                     timeout_time = sync_state.get("ack_timeout_time", 0)
                     if now >= timeout_time:

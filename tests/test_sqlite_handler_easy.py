@@ -141,6 +141,25 @@ def test_room_messages_and_sync_flow(tmp_path):
     assert h.get_room_message_count(room_hash) == 0
 
 
+def test_room_relogin_preserves_acknowledged_fraction_in_same_second(tmp_path):
+    h = _make_handler(tmp_path)
+    room_hash = "0xAA"
+    author, client = "11" * 32, "22" * 32
+    assert h.insert_room_message(room_hash, author, "first", 123.25, 122, 0)
+    assert h.insert_room_message(room_hash, author, "second", 123.75, 122, 0)
+    assert h.upsert_client_sync(room_hash, client, sync_since=123.25)
+    assert h.upsert_client_sync(room_hash, client, sync_since=123, preserve_sync_fraction=True)
+    sync = h.get_client_sync(room_hash, client)
+    assert sync["sync_since"] == 123.25
+    assert [
+        row["message_text"]
+        for row in h.get_unsynced_messages(room_hash, client, sync_since=sync["sync_since"])
+    ] == ["second"]
+
+    assert h.upsert_client_sync(room_hash, client, sync_since=0, preserve_sync_fraction=True)
+    assert h.get_client_sync(room_hash, client)["sync_since"] == 0
+
+
 def test_store_and_delete_advert(tmp_path):
     h = _make_handler(tmp_path)
 

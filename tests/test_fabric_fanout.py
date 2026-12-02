@@ -546,6 +546,17 @@ async def test_monitor_mode_blocks_relay_fanout_but_not_local_fanout():
 
 
 @pytest.mark.asyncio
+async def test_failed_local_origin_is_recorded_but_withheld_from_mqtt():
+    rig = _Rig({"origin_tx": "all"}, mode="no_tx")
+    assert await rig.handler(_flood(), {}, local_transmission=True) is False
+    record = rig.records()[-1]
+    assert record["local_transmission"] is True
+    assert record["transmitted"] is False
+    assert rig.handler.storage.record_packet.call_args.kwargs["skip_mqtt"] is True
+    assert not rig.air.order
+
+
+@pytest.mark.asyncio
 async def test_local_origin_default_mode_keeps_single_fabric_send():
     rig = _Rig({"repeat_on_ingress": True})  # origin_tx defaults to "default"
     assert await rig.handler(_flood(), {}, local_transmission=True) is True

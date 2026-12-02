@@ -684,6 +684,8 @@ class RepeaterDaemon:
                 identity_manager=self.identity_manager,
                 packet_injector=self.router.inject_packet,
                 acl_dict=self.login_helper.get_acl_dict(),  # Per-identity ACLs
+                local_room_delivery=self.router.deliver_local_room_post,
+                is_local_room_client=self.router.has_local_companion,
                 log_fn=logger.info,
                 config_path=getattr(self, "config_path", None),  # For CLI to save changes
                 config=self.config,  # For CLI to read/modify settings

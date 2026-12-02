@@ -7,10 +7,11 @@ This module processes login requests and manages authentication for all identiti
 import asyncio
 import logging
 import time
+from copy import copy
 
 from openhop_core.node.handlers.anon_request import AnonRateLimiter, AnonRequestHandler
 from openhop_core.node.handlers.login_server import LoginServerHandler
-from openhop_core.protocol.constants import PAYLOAD_TYPE_ANON_REQ
+from openhop_core.protocol.constants import PAYLOAD_TYPE_ANON_REQ, PH_ROUTE_MASK, ROUTE_TYPE_DIRECT
 
 logger = logging.getLogger("LoginHelper")
 
@@ -199,6 +200,7 @@ class LoginHelper:
                     sync_kwargs = {}
                     if sync_since is not None:
                         sync_kwargs["sync_since"] = sync_since
+                        sync_kwargs["preserve_sync_fraction"] = True
                     self.sqlite_handler.upsert_client_sync(
                         room_hash=f"0x{hash_byte:02X}",
                         client_pubkey=client_identity.get_public_key().hex(),
@@ -355,6 +357,35 @@ class LoginHelper:
             return features
 
         return features_fn
+
+    async def process_local_room_login(self, packet):
+        """Authenticate an in-process room login and build a zero-hop reply."""
+        registered = self.handlers.get(packet.payload[0])
+        if registered is None or not registered.login_handler.is_room_server:
+            return False, None
+
+        # Use the registered Room ACL and wire format. Give this invocation its
+        # own send callback so concurrent logins over radio keep their own routes.
+        room = registered.login_handler
+        handler = LoginServerHandler(
+            local_identity=room.local_identity,
+            log_fn=self.log_fn,
+            authenticate_callback=room.authenticate,
+            is_room_server=True,
+            get_out_path=lambda _client: (b"", 0),
+        )
+        reply = None
+
+        def capture_reply(response, _delay_ms):
+            nonlocal reply
+            reply = response
+
+        handler.set_send_packet_callback(capture_reply)
+        local_packet = copy(packet)
+        local_packet.header = (packet.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_DIRECT
+        local_packet.set_path(b"")
+        result = await handler(local_packet)
+        return result.authenticated, reply
 
     async def process_login_packet(self, packet):
 

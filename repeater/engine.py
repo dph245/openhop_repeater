@@ -677,6 +677,7 @@ class RepeaterHandler(BaseHandler):
             lbt_channel_busy=lbt_channel_busy,
             packet_hash=pkt_hash_full,
         )
+        packet_record["local_transmission"] = local_transmission
 
         # Store packet record to persistent storage
         # Skip mqtt only for invalid packets (not duplicates or operational drops)
@@ -688,7 +689,7 @@ class RepeaterHandler(BaseHandler):
                     DropReason.EMPTY_PAYLOAD,
                     DropReason.PATH_TOO_LONG,
                 )
-                skip_mqtt = drop_reason in invalid_reasons if drop_reason else False
+                skip_mqtt = (local_transmission and not transmitted) or drop_reason in invalid_reasons
                 self.storage.record_packet(packet_record, skip_mqtt=skip_mqtt, tx_egress=tx_egress)
             except Exception as e:
                 logger.error(f"Failed to store packet record: {e}")

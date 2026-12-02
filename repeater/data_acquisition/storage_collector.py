@@ -326,10 +326,8 @@ class StorageCollector:
 
         Args:
             packet_record: Dictionary containing packet information
-            skip_mqtt: The caller determined this packet is invalid (it could not
-                be parsed); withhold it from the brokers. Classifying a packet is
-                the caller's job — a drop_reason alone does not mean invalid, as
-                duplicates, policy drops and traces all carry one.
+            skip_mqtt: Withhold an invalid packet or a failed local TX attempt
+                from the brokers. The caller classifies the observation.
             tx_egress: One entry per physical send on a node with two or more
                 radios, stored beside the packet. Kept off packet_record so it
                 does not ride along on every websocket, Glass and MQTT publish.
@@ -382,11 +380,9 @@ class StorageCollector:
         driven separately by _stats_broadcast_loop so the writer thread is not
         held by the multi-second get_packet_stats(24h) query.
 
-        ``skip_mqtt`` withholds a packet the caller judged invalid (a malformed
-        advert, an empty payload, an over-long path) from the brokers only. It
-        is still stored and still reaches Glass and the dashboard, which are
-        the surfaces an operator debugs their own RF from; what it must not do
-        is feed a network-wide observer a packet this node could not parse.
+        ``skip_mqtt`` withholds an invalid packet or a failed local TX attempt
+        from the brokers. The record is still stored and reaches Glass and the
+        dashboard for local diagnostics.
 
         The caller's judgement is taken as final here. Re-deriving it from
         ``drop_reason`` would silence traces, duplicates and policy drops,
@@ -402,7 +398,7 @@ class StorageCollector:
 
         if skip_mqtt:
             logger.debug(
-                "Skipping mqtt publish for invalid packet: %s",
+                "Withholding packet from MQTT: %s",
                 packet_record.get("drop_reason"),
             )
             return

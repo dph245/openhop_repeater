@@ -75,6 +75,43 @@ def _make_room_server(db=None, acl=None, injector=None, max_posts=8):
 
 
 @pytest.mark.asyncio
+async def test_local_room_sync_continues_while_radio_push_is_waiting():
+    radio_client = _FakeClient(b"R" * 32)
+    local_client = _FakeClient(b"L" * 32)
+    db = _FakeDB()
+    db.get_unsynced_messages.return_value = [{"id": 1, "post_timestamp": time.time() - 10}]
+    room = _make_room_server(db=db, acl=_FakeACL([radio_client, local_client]))
+    room.is_local_room_client = lambda key: key == local_client.id.get_public_key()
+    radio_started = asyncio.Event()
+    radio_cancelled = asyncio.Event()
+    local_done = asyncio.Event()
+
+    async def push(client, _post):
+        if client is radio_client:
+            radio_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                radio_cancelled.set()
+        else:
+            await radio_started.wait()
+            local_done.set()
+
+    room.push_post_to_client = push
+    with (
+        patch("repeater.handler_helpers.room_server.SYNC_PUSH_INTERVAL_MS", 1),
+        patch("repeater.handler_helpers.room_server.secrets.randbelow", return_value=0),
+    ):
+        await room.start()
+        try:
+            await asyncio.wait_for(local_done.wait(), 1)
+            assert not radio_cancelled.is_set()
+        finally:
+            await room.stop()
+    assert radio_cancelled.is_set()
+
+
+@pytest.mark.asyncio
 async def test_room_server_add_post_stores_message_and_updates_sync_state():
     db = _FakeDB()
     rs = _make_room_server(db=db, acl=_FakeACL([_FakeClient(b"C" * 32)]))

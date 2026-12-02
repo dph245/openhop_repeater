@@ -4765,13 +4765,26 @@ class SQLiteHandler:
                 )
 
                 if "sync_since" in kwargs:
+                    # A wire login reports whole seconds. Keep the precise ACK
+                    # cursor when it identifies the same second.
                     conn.execute(
                         """
                         UPDATE room_client_sync
-                        SET sync_since = ?
+                        SET sync_since = CASE
+                            WHEN ? AND CAST(sync_since AS INTEGER) = ? AND sync_since > ?
+                            THEN sync_since
+                            ELSE ?
+                        END
                         WHERE room_hash = ? AND client_pubkey = ?
                         """,
-                        (kwargs["sync_since"], room_hash, client_pubkey),
+                        (
+                            kwargs.get("preserve_sync_fraction", False),
+                            sync_since,
+                            sync_since,
+                            sync_since,
+                            room_hash,
+                            client_pubkey,
+                        ),
                     )
                 if "pending_ack_crc" in kwargs:
                     conn.execute(

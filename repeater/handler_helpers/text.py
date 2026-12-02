@@ -154,6 +154,8 @@ class TextHelper:
         config_manager=None,
         sqlite_handler=None,
         send_advert_callback=None,
+        local_room_delivery=None,
+        is_local_room_client=None,
     ):
 
         self.identity_manager = identity_manager
@@ -162,6 +164,8 @@ class TextHelper:
         self.acl_dict = acl_dict or {}  # Per-identity ACLs keyed by hash_byte
         self.sqlite_handler = sqlite_handler  # For room server database operations
         self.send_advert_callback = send_advert_callback  # Callback to send repeater advert
+        self.local_room_delivery = local_room_delivery
+        self.is_local_room_client = is_local_room_client
 
         # Dictionary of handlers keyed by dest_hash
         self.handlers = {}
@@ -305,6 +309,8 @@ class TextHelper:
                     config_path=self.config_path or "",
                     config=self.config or {},
                     config_manager=self.config_manager,
+                    local_room_delivery=self.local_room_delivery,
+                    is_local_room_client=self.is_local_room_client,
                 )
 
                 self.room_servers[hash_byte] = room_server

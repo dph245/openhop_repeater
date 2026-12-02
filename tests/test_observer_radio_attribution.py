@@ -101,6 +101,16 @@ def test_single_radio_payload_carries_no_radio_ids():
     assert "tx_radio_ids" not in payload
 
 
+def test_originated_transmission_serializes_as_tx_with_successful_egress():
+    payload = _serialize(
+        _packet_record(local_transmission=True, transmitted=True, tx_radio_ids=["local", "link"]),
+        include_radio_ids=True,
+    )
+    assert payload["direction"] == "tx"
+    assert "rx_radio_id" not in payload
+    assert payload["tx_radio_ids"] == ["local", "link"]
+
+
 def test_single_radio_payload_is_unchanged_from_pre_attribution_builds():
     """Observers parsing the old schema must see byte-identical JSON."""
     expected_keys = {

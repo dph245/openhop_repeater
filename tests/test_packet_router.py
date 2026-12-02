@@ -1262,6 +1262,34 @@ class TestPacketRouterRoutingBranches(unittest.IsolatedAsyncioTestCase):
 
 
 class TestInjectedTxRawEcho(unittest.IsolatedAsyncioTestCase):
+    async def test_injected_tx_is_not_recorded_again_after_local_consumption(self):
+        daemon = _make_daemon()
+        daemon.text_helper = MagicMock(
+            handlers={0xFF: object()}, process_text_packet=AsyncMock(return_value=True)
+        )
+        router = PacketRouter(daemon)
+        packet = _make_packet(TextMessageHandler.payload_type())
+        self.assertTrue(await router.inject_packet(packet))
+        await router._route_packet(await router.queue.get())
+        daemon.text_helper.process_text_packet.assert_awaited_once()
+        daemon.repeater_handler.assert_awaited_once()
+        daemon.repeater_handler.record_packet_only.assert_not_called()
+
+    async def test_policy_drop_blocks_room_handler_and_preserves_engine_recording(self):
+        daemon = _make_daemon()
+        daemon.text_helper = MagicMock(
+            handlers={0xFF: object()}, process_text_packet=AsyncMock(return_value=True)
+        )
+        daemon.companion_bridges = {0xFF: _make_bridge()}
+        daemon.repeater_handler.policy_engine = PolicyEngine(
+            {"enabled": True, "default_action": "drop"}
+        )
+        router = PacketRouter(daemon)
+        await router._route_packet(_make_packet(TextMessageHandler.payload_type()))
+        daemon.text_helper.process_text_packet.assert_not_awaited()
+        daemon.companion_bridges[0xFF].process_received_packet.assert_not_awaited()
+        daemon.repeater_handler.assert_awaited_once()
+
     """inject_packet echoes local TX to companion clients as raw RX (0x88)."""
 
     async def test_inject_packet_echoes_raw_tx_to_companions(self):
