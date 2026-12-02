@@ -13,9 +13,16 @@ import logging
 import shutil
 from typing import Callable, Optional
 
-from openhop_core.companion.constants import RESP_CODE_NO_MORE_MESSAGES
+from openhop_core.companion.constants import (
+    CMD_SEND_CHANNEL_TXT_MSG,
+    CMD_SEND_TXT_MSG,
+    RESP_CODE_NO_MORE_MESSAGES,
+    TXT_TYPE_PLAIN,
+)
 from openhop_core.companion.frame_server import CompanionFrameServer as _BaseFrameServer
 from openhop_core.companion.models import QueuedMessage
+
+from .bridge import frame_text_command
 
 logger = logging.getLogger("CompanionFrameServer")
 
@@ -183,6 +190,18 @@ class CompanionFrameServer(_BaseFrameServer):
     # -----------------------------------------------------------------
     # Non-blocking command overrides (keep event loop responsive)
     # -----------------------------------------------------------------
+
+    async def _handle_cmd(self, payload: bytes) -> None:
+        if payload[:2] == bytes([CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN]) or payload[:1] == bytes(
+            [CMD_SEND_CHANNEL_TXT_MSG]
+        ):
+            token = frame_text_command.set((self.bridge, asyncio.current_task()))
+            try:
+                await super()._handle_cmd(payload)
+            finally:
+                frame_text_command.reset(token)
+            return
+        await super()._handle_cmd(payload)
 
     async def _cmd_sync_next_message(self, data: bytes) -> None:
         """Sync next message; run persistence read in thread so SQLite does not block."""

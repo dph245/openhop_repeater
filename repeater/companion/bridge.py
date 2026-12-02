@@ -11,13 +11,16 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections import deque
 from collections.abc import Mapping
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Callable, Optional
 
 from openhop_core.companion import CompanionBridge
 from openhop_core.companion.constants import TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA
 from openhop_core.companion.models import MessageEvent
+from openhop_core.protocol import Packet
 
 from repeater import __version__ as repeater_version
 
@@ -26,6 +29,13 @@ logger = logging.getLogger("RepeaterCompanionBridge")
 # How long stop() lets queued history rows be written: inside the daemon's 5 s
 # shutdown step.
 _HISTORY_FLUSH_TIMEOUT_SEC = 3.0
+_FRAME_TEXT_TX_QUEUE_SIZE = 16
+
+# Core shares its send methods between the frame server and other callers.
+# Scope queue admission to the frame's bridge and command task.
+frame_text_command: ContextVar[tuple[object, asyncio.Task | None] | None] = ContextVar(
+    "frame_text_command", default=None
+)
 
 
 def _prefs_bytes_from_json(value: Any) -> bytes:
@@ -94,6 +104,9 @@ class RepeaterCompanionBridge(CompanionBridge):
         # (a VACUUM, a purge): as many as the offline queue holds by default.
         self._history_queue: asyncio.Queue = asyncio.Queue(maxsize=512)
         self._history_writer: Optional[asyncio.Task] = None
+        self._frame_text_tx_queue: deque[Packet] = deque()
+        self._frame_text_tx_task: asyncio.Task | None = None
+        self._frame_text_tx_closed = False
         # Set by retire(): the companion was deleted, so nothing more is recorded.
         self._retired = False
         super().__init__(
@@ -130,6 +143,38 @@ class RepeaterCompanionBridge(CompanionBridge):
             on_message_sent = getattr(self, "on_message_sent", None)
             if callable(on_message_sent):
                 on_message_sent(self._record_sent)
+
+    async def _send_packet(
+        self, pkt: Packet, wait_for_ack: bool = False, expected_crc: int | None = None
+    ) -> bool:
+        if wait_for_ack or frame_text_command.get() != (self, asyncio.current_task()):
+            return await super()._send_packet(pkt, wait_for_ack, expected_crc)
+
+        # A frame client gets SENT/OK once the encoded packet is accepted, as
+        # with firmware queueing. The worker uses the same repeater injector.
+        if self._frame_text_tx_closed:
+            return False
+        if len(self._frame_text_tx_queue) >= _FRAME_TEXT_TX_QUEUE_SIZE:
+            logger.warning("Companion %s: text TX queue full", self._companion_hash)
+            return False
+        self._frame_text_tx_queue.append(pkt)
+        if self._frame_text_tx_task is None or self._frame_text_tx_task.done():
+            self._frame_text_tx_task = asyncio.create_task(self._send_frame_text_packets())
+        return True
+
+    async def _send_frame_text_packets(self) -> None:
+        # A worker may outlive the client task that submitted the packet.
+        frame_text_command.set(None)
+        while self._frame_text_tx_queue:
+            packet = self._frame_text_tx_queue.popleft()
+            try:
+                if await super()._send_packet(packet):
+                    continue
+            except Exception:
+                logger.exception("Companion %s: queued text TX raised", self._companion_hash)
+            else:
+                logger.warning("Companion %s: queued text TX failed", self._companion_hash)
+            self.stats.record_tx_error()
 
     def _record_history(self, event) -> None:
         """Record a received MessageEvent, ChannelMessageEvent or ChannelDataEvent.
@@ -210,6 +255,16 @@ class RepeaterCompanionBridge(CompanionBridge):
         The writer is left running: the router still delivers messages while it
         drains, after the bridges stop, and asyncio.run() ends the writer with the loop.
         """
+        self._frame_text_tx_closed = True
+        task = self._frame_text_tx_task
+        self._frame_text_tx_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._frame_text_tx_queue.clear()
         await super().stop()
         if self._history_writer is None:
             return
